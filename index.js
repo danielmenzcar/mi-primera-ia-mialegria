@@ -1,12 +1,13 @@
-// Servidor de "Mi Primera IA Mi Alegría".
-// Guarda la clave de Claude, revisa quién entra y pone los topes de gasto. No guarda las preguntas ni las respuestas.
+// Servidor del Portal de ventas Mi Alegría.
+// Guarda las cuentas y las ventas, entrega el portal solo a quien inició sesión y le pregunta a Claude. No guarda las preguntas ni las respuestas.
+// El portal también vive en la base: aquí no hay ventas ni reportes.
 const DIA = 864e5;
 const PRECIOS = { // dólares por millón de tokens: [entrada, salida]
   'claude-haiku-5-5': [0.10, 0.50],
   'claude-sonnet-5-5': [2, 10],
 };
 const MODELOS = { rapida: 'claude-haiku-5-5', fondo: 'claude-sonnet-5-5' };
-const MAX_BYTES = 250_000;
+const MAX_BYTES = 900_000;
 
 class Alto extends Error { constructor(estado, codigo, texto) { super(texto); this.estado = estado; this.codigo = codigo; } }
 const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
@@ -17,7 +18,9 @@ const limpia = c => String(c ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 
 let listo;
 const tablas = db => listo ??= db.batch([
-  'CREATE TABLE IF NOT EXISTS personas (id TEXT PRIMARY KEY, nombre TEXT NOT NULL, codigo TEXT NOT NULL UNIQUE, creada INTEGER NOT NULL)',
+  // clave: huella de lo que manda el navegador, que ya viene de 600,000 vueltas de PBKDF2. La contraseña nunca llega aquí.
+  'CREATE TABLE IF NOT EXISTS usuarios (usuario TEXT PRIMARY KEY, nombre TEXT NOT NULL, rol TEXT NOT NULL, clave TEXT NOT NULL, activa INTEGER NOT NULL, temporal INTEGER NOT NULL)', // temporal: 0, o la fecha en que vence
+  'CREATE TABLE IF NOT EXISTS nube (col TEXT NOT NULL, id TEXT NOT NULL, fecha TEXT NOT NULL, meta TEXT NOT NULL, gz TEXT, ligero TEXT, PRIMARY KEY (col, id))',
   'CREATE TABLE IF NOT EXISTS sesiones (token TEXT PRIMARY KEY, persona TEXT NOT NULL, vence INTEGER NOT NULL)',
   'CREATE TABLE IF NOT EXISTS cuentas (clave TEXT PRIMARY KEY, n REAL NOT NULL, vence INTEGER NOT NULL)',
 ].map(q => db.prepare(q))).catch(e => { listo = null; throw e; });
@@ -26,28 +29,100 @@ const cuanto = async (db, clave) => (await db.prepare('SELECT n FROM cuentas WHE
 const claveMes = () => 'gasto|' + new Date().toISOString().slice(0, 7);
 const claveDia = id => 'uso|' + id + '|' + new Date().toISOString().slice(0, 10);
 
-async function entrar(p, env, req) {
-  const db = env.DB, ahora = Date.now(), ip = await huella('ip|' + (req.headers.get('cf-connecting-ip') || '')), k = 'falla|' + ip.slice(0, 24) + '|' + Math.floor(ahora / 36e5);
-  if (await cuanto(db, k) >= 10) throw new Alto(429, 'espera', 'Demasiados intentos. Espera una hora.');
-  const c = limpia(p.codigo), duenio = limpia(env.CODIGO_DUENO);
-  if (duenio.length < 16) throw new Alto(500, 'config', 'Falta poner CODIGO_DUENO de 16 letras o números, o más.');
-  const h = await huella(c);
-  const quien = h === await huella(duenio) ? { id: 'duenio', nombre: 'Dueño' } : await db.prepare('SELECT id, nombre FROM personas WHERE codigo = ?').bind(h).first();
-  if (!quien) { await suma(db, k, 1, ahora + 2 * 36e5); throw new Alto(401, 'codigo', 'Ese código no es correcto.'); }
-  const token = azar(40);
+const ADMIN = 'Administrador', ROLES = [ADMIN, 'Trabajador'];
+const usuarioDe = u => { u = String(u ?? '').trim().toLowerCase(); if (!/^[a-z0-9._-]{3,30}$/.test(u)) throw new Alto(400, 'usuario', 'El usuario lleva de 3 a 30 letras o números, sin espacios ni acentos.'); return u; };
+const claveDe = async (u, c) => { if (!/^[0-9a-f]{64}$/.test(c)) throw new Alto(400, 'pedido', 'El pedido no se entiende.'); return huella('clave|' + u + '|' + c); };
+const nombreDe = n => { n = String(n ?? '').trim().slice(0, 60); if (!n) throw new Alto(400, 'nombre', 'Escribe el nombre.'); return n; };
+const soloAdmin = yo => { if (yo.rol !== ADMIN) throw new Alto(403, 'permiso', 'Solo un administrador puede hacer esto.'); };
+
+// Máximo 10 intentos fallidos por hora desde una conexión y 20 contra una misma cuenta.
+async function frena(db, req, u) {
+  const ahora = Date.now(), h = Math.floor(ahora / 36e5), ip = (await huella('ip|' + (req.headers.get('cf-connecting-ip') || ''))).slice(0, 24);
+  const k1 = 'falla|' + ip + '|' + h, k2 = 'fallau|' + u + '|' + h;
+  if (await cuanto(db, k1) >= 10 || await cuanto(db, k2) >= 20) throw new Alto(429, 'espera', 'Demasiados intentos. Espera una hora.');
+  return async () => { await suma(db, k1, 1, ahora + 2 * 36e5); await suma(db, k2, 1, ahora + 2 * 36e5); };
+}
+async function abre(db, q) {
+  const token = azar(40), ahora = Date.now(), vence = ahora + 7 * DIA;
   await db.batch([
-    db.prepare('INSERT INTO sesiones VALUES (?, ?, ?)').bind(await huella(token), quien.id, ahora + 7 * DIA),
+    db.prepare('INSERT INTO sesiones VALUES (?, ?, ?)').bind(await huella(token), q.usuario, vence),
     db.prepare('DELETE FROM sesiones WHERE vence < ?').bind(ahora),
     db.prepare('DELETE FROM cuentas WHERE vence < ?').bind(ahora),
   ]);
-  return { token, nombre: quien.nombre, duenio: quien.id === 'duenio' };
+  return { token, usuario: q.usuario, nombre: q.nombre, rol: q.rol, vence, cambiar: q.temporal > 0 };
 }
-
+async function entrar(p, env, req) {
+  const db = env.DB, u = String(p.usuario ?? '').trim().toLowerCase().slice(0, 30), falla = await frena(db, req, u);
+  const q = await db.prepare('SELECT * FROM usuarios WHERE usuario = ?').bind(u).first(), c = /^[0-9a-f]{64}$/.test(p.clave) ? await claveDe(u, p.clave) : '';
+  if (!q || !c || q.clave !== c) { await falla(); throw new Alto(401, 'clave', 'El usuario o la contraseña no coinciden.'); }
+  if (!q.activa) throw new Alto(403, 'inactiva', 'Esta cuenta está desactivada. Pide ayuda a un administrador.');
+  if (q.temporal && q.temporal < Date.now()) throw new Alto(403, 'vencida', 'Tu contraseña temporal ya venció. Pide otra a un administrador.');
+  return abre(db, q);
+}
+// El dueño crea su cuenta, o recupera su contraseña, con CODIGO_DUENO.
+async function activar(p, env, req) {
+  const db = env.DB, falla = await frena(db, req, '*codigo'), duenio = limpia(env.CODIGO_DUENO);
+  if (duenio.length < 16) throw new Alto(500, 'config', 'Falta poner CODIGO_DUENO de 16 letras o números, o más.');
+  if (await huella(limpia(p.codigo)) !== await huella(duenio)) { await falla(); throw new Alto(401, 'codigo', 'Ese código no es correcto.'); }
+  const u = usuarioDe(p.usuario), q = { usuario: u, nombre: nombreDe(p.nombre), rol: ADMIN, temporal: 0 }, c = await claveDe(u, p.clave);
+  await db.batch([
+    db.prepare('INSERT INTO usuarios VALUES (?1, ?2, ?3, ?4, 1, 0) ON CONFLICT(usuario) DO UPDATE SET nombre = ?2, rol = ?3, clave = ?4, activa = 1, temporal = 0').bind(u, q.nombre, ADMIN, c),
+    db.prepare('DELETE FROM sesiones WHERE persona = ?').bind(u),
+  ]);
+  return abre(db, q);
+}
 async function sesion(env, req) {
   const t = (req.headers.get('authorization') || '').replace(/^Bearer /, '');
-  const s = t && await env.DB.prepare('SELECT s.persona, p.nombre FROM sesiones s LEFT JOIN personas p ON p.id = s.persona WHERE s.token = ? AND s.vence > ?').bind(await huella(t), Date.now()).first();
-  if (!s || (s.persona !== 'duenio' && !s.nombre)) throw new Alto(401, 'sesion', 'Tu sesión se cerró. Entra otra vez con tu código.');
-  return { id: s.persona, nombre: s.nombre || 'Dueño', duenio: s.persona === 'duenio' };
+  const q = t && await env.DB.prepare('SELECT u.usuario, u.nombre, u.rol, u.temporal, s.vence FROM sesiones s JOIN usuarios u ON u.usuario = s.persona WHERE s.token = ? AND s.vence > ? AND u.activa = 1').bind(await huella(t), Date.now()).first();
+  if (!q) throw new Alto(401, 'sesion', 'Tu sesión se cerró. Entra otra vez.');
+  return { id: q.usuario, ...q };
+}
+async function cambiar(p, env, yo) {
+  const c = await claveDe(yo.usuario, p.clave), db = env.DB;
+  if (c === await db.prepare('SELECT clave FROM usuarios WHERE usuario = ?').bind(yo.usuario).first('clave')) throw new Alto(400, 'igual', 'Elige una contraseña distinta a la que te dieron.');
+  await db.batch([db.prepare('UPDATE usuarios SET clave = ?, temporal = 0 WHERE usuario = ?').bind(c, yo.usuario), db.prepare('DELETE FROM sesiones WHERE persona = ?').bind(yo.usuario)]);
+  return abre(db, { ...yo, temporal: 0 });
+}
+async function usuarios(p, env, yo) {
+  soloAdmin(yo); const db = env.DB;
+  if (p.accion && p.accion !== 'lista') {
+    const u = usuarioDe(p.usuario), hay = await db.prepare('SELECT usuario FROM usuarios WHERE usuario = ?').bind(u).first(), sale = db.prepare('DELETE FROM sesiones WHERE persona = ?').bind(u);
+    if (u === yo.usuario) throw new Alto(400, 'tuya', 'No puedes cambiar tu propia cuenta desde aquí.');
+    if (p.accion === 'crear') {
+      if (hay) throw new Alto(400, 'existe', 'Ese usuario ya existe. Prueba con otro.');
+      if (!ROLES.includes(p.rol)) throw new Alto(400, 'rol', 'Elige el tipo de cuenta.');
+      await db.prepare('INSERT INTO usuarios VALUES (?, ?, ?, ?, 1, ?)').bind(u, nombreDe(p.nombre), p.rol, await claveDe(u, p.clave), Date.now() + 7 * DIA).run();
+    } else if (!hay) throw new Alto(404, 'falta', 'Esa cuenta ya no existe.');
+    else if (p.accion === 'clave') await db.batch([db.prepare('UPDATE usuarios SET clave = ?, temporal = ? WHERE usuario = ?').bind(await claveDe(u, p.clave), Date.now() + 7 * DIA, u), sale]);
+    else if (p.accion === 'activa') await db.batch([db.prepare('UPDATE usuarios SET activa = ? WHERE usuario = ?').bind(p.activa ? 1 : 0, u), sale]);
+    else if (p.accion === 'borrar') await db.batch([db.prepare('DELETE FROM usuarios WHERE usuario = ?').bind(u), sale]);
+    else throw new Alto(400, 'pedido', 'El pedido no se entiende.');
+  }
+  const { results } = await db.prepare('SELECT usuario, nombre, rol, activa, temporal FROM usuarios ORDER BY nombre').all();
+  return { usuarios: results, gasto: +(await cuanto(db, claveMes())).toFixed(4), tope: Number(env.TOPE_USD_MES) || 10 };
+}
+
+// Datos del portal. Todos leen las ventas; solo un administrador las cambia. Cualquiera deja opiniones, sugerencias y avisos, y solo un administrador los lee.
+const COL = { app: ['admin', 'admin'], cargas: ['todos', 'admin'], ajustes: ['admin', 'admin'], opiniones: ['admin', 'todos'], sugerencias: ['admin', 'todos'], avisos: ['admin', 'todos'] };
+async function nube(p, env, yo) {
+  const db = env.DB, reg = COL[p.col]; if (!reg) throw new Alto(400, 'pedido', 'El pedido no se entiende.');
+  const lee = p.op === 'lista' || p.op === 'trae', puede = reg[lee ? 0 : 1] === 'todos' || yo.rol === ADMIN || (lee && p.op === 'trae' && !p.ids && p.col === 'ajustes' && ['historico', 'metas'].includes(p.id));
+  if (!puede || (p.op === 'borra' && yo.rol !== ADMIN)) throw new Alto(403, 'permiso', 'Tu cuenta no tiene permiso para esto.');
+  if (p.op === 'lista') return { docs: (await db.prepare('SELECT id, fecha, meta FROM nube WHERE col = ? AND fecha >= ? ORDER BY fecha DESC LIMIT 5000').bind(p.col, String(p.desde || '')).all()).results };
+  if (p.op === 'trae') {
+    const ids = (Array.isArray(p.ids) ? p.ids : [p.id]).slice(0, 40).map(String), c = p.ligero ? 'COALESCE(ligero, gz)' : 'gz';
+    return { docs: (await db.prepare(`SELECT id, meta, ${c} AS gz FROM nube WHERE col = ? AND id IN (${ids.map(() => '?').join()})`).bind(p.col, ...ids).all()).results };
+  }
+  const id = String(p.id ?? ''); if (!/^[\w.@-]{1,120}$/.test(id)) throw new Alto(400, 'pedido', 'El pedido no se entiende.');
+  if (p.op === 'borra') { await db.prepare('DELETE FROM nube WHERE col = ? AND id = ?').bind(p.col, id).run(); return {}; }
+  if (p.op !== 'pon' || typeof p.meta !== 'string') throw new Alto(400, 'pedido', 'El pedido no se entiende.');
+  if (yo.rol !== ADMIN) {
+    if (p.meta.length > 6000 || p.gz) throw new Alto(413, 'largo', 'Es demasiado largo.');
+    if (await suma(db, 'deja|' + yo.usuario + '|' + Math.floor(Date.now() / DIA), 1, Date.now() + 2 * DIA) > 60) throw new Alto(429, 'dia', 'Llegaste al límite de hoy.');
+    if (await db.prepare('SELECT 1 AS x FROM nube WHERE col = ? AND id = ?').bind(p.col, id).first() && p.col !== 'avisos') throw new Alto(403, 'permiso', 'Eso ya existe.');
+  }
+  await db.prepare('INSERT INTO nube VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(col, id) DO UPDATE SET fecha = ?3, meta = ?4, gz = ?5, ligero = ?6').bind(p.col, id, String(p.fecha || ''), p.meta, p.gz ? String(p.gz) : null, p.ligero ? String(p.ligero) : null).run();
+  return {};
 }
 
 async function preguntar(p, env, yo) {
@@ -79,20 +154,6 @@ async function preguntar(p, env, yo) {
   return { contenido: d.content || [], fin: d.stop_reason };
 }
 
-async function personas(p, env, yo) {
-  if (!yo.duenio) throw new Alto(403, 'permiso', 'Solo el dueño puede hacer esto.');
-  const db = env.DB; let codigo;
-  if (p.accion === 'crear') {
-    const nombre = String(p.nombre ?? '').trim().slice(0, 60); if (!nombre) throw new Alto(400, 'nombre', 'Escribe el nombre.');
-    codigo = azar(16).match(/.{4}/g).join('-');
-    await db.prepare('INSERT INTO personas VALUES (?, ?, ?, ?)').bind(azar(12), nombre, await huella(limpia(codigo)), Date.now()).run();
-  } else if (p.accion === 'quitar') {
-    await db.batch([db.prepare('DELETE FROM personas WHERE id = ?').bind(String(p.id)), db.prepare('DELETE FROM sesiones WHERE persona = ?').bind(String(p.id))]);
-  }
-  const { results } = await db.prepare('SELECT id, nombre, creada FROM personas ORDER BY nombre').all();
-  return { codigo, personas: results, gasto: +(await cuanto(db, claveMes())).toFixed(4), tope: Number(env.TOPE_USD_MES) || 10 };
-}
-
 export default {
   async fetch(req, env) {
     const de = req.headers.get('origin') || '', ok = String(env.ORIGENES || '').split(',').map(x => x.trim()).includes(de);
@@ -100,7 +161,7 @@ export default {
     const da = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: h });
     if (req.method === 'OPTIONS') return new Response(null, { status: ok ? 204 : 403, headers: h });
     const ruta = new URL(req.url).pathname;
-    if (req.method === 'GET' && ruta === '/') return da({ servidor: 'Mi Primera IA Mi Alegría', clave: !!env.ANTHROPIC_API_KEY, codigo: limpia(env.CODIGO_DUENO).length >= 16, base: !!env.DB });
+    if (req.method === 'GET' && ruta === '/') return da({ servidor: 'Portal de ventas Mi Alegría', version: 2, clave: !!env.ANTHROPIC_API_KEY, codigo: limpia(env.CODIGO_DUENO).length >= 16, base: !!env.DB });
     if (req.method !== 'POST') return da({ error: 'No existe.' }, 404);
     if (!ok) return da({ error: 'Esta página no tiene permiso.' }, 403);
     try {
@@ -109,9 +170,19 @@ export default {
       if (!p || typeof p !== 'object') throw new Alto(400, 'pedido', 'El pedido no se entiende.');
       await tablas(env.DB);
       if (ruta === '/entrar') return da(await entrar(p, env, req));
+      if (ruta === '/activar') return da(await activar(p, env, req));
       const yo = await sesion(env, req);
+      if (ruta === '/clave') return da(await cambiar(p, env, yo));
+      if (yo.temporal && ruta !== '/salir') throw new Alto(403, 'cambiar', 'Primero elige tu contraseña.');
+      if (ruta === '/portal') {
+        const gz = await env.DB.prepare("SELECT gz FROM nube WHERE col = 'app' AND id = 'portal'").first('gz');
+        if (!gz) throw new Alto(404, 'sinportal', 'Falta cargar el portal.');
+        return da({ gz });
+      }
+      if (ruta === '/yo') return da({ usuario: yo.usuario, nombre: yo.nombre, rol: yo.rol, vence: yo.vence });
+      if (ruta === '/nube') return da(await nube(p, env, yo));
       if (ruta === '/preguntar') return da(await preguntar(p, env, yo));
-      if (ruta === '/personas') return da(await personas(p, env, yo));
+      if (ruta === '/usuarios') return da(await usuarios(p, env, yo));
       if (ruta === '/salir') { await env.DB.prepare('DELETE FROM sesiones WHERE token = ?').bind(await huella(req.headers.get('authorization').replace(/^Bearer /, ''))).run(); return da({}); }
       return da({ error: 'No existe.' }, 404);
     } catch (e) {

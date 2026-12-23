@@ -1,14 +1,9 @@
-# Servidor de Mi Primera IA Mi Alegría
+# Servidor del Portal de ventas Mi Alegría
 
-Guarda la clave de Claude fuera de la página, revisa quién entra y pone topes de gasto. No guarda preguntas ni respuestas.
+Entrega el portal y las ventas solo a quien tiene cuenta. Se publica solo en Cloudflare con cada cambio en `main`.
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/danielmenzcar/mi-primer-programa-de-mialegria/tree/main/servidor)
-
-Al instalarlo pide dos datos secretos:
-
-- `ANTHROPIC_API_KEY`: la clave de la API de Claude.
-- `CODIGO_DUENO`: un código inventado de 16 letras y números o más. Con él se entra a dar acceso a las personas.
-
-**Nunca pongas esos datos en este repositorio.** Van solo en Cloudflare.
-
-Topes: 60 dólares al mes (`TOPE_USD_MES`) y 150 consultas al día por persona (`CONSULTAS_DIA`). Al llegar al tope, deja de contestar.
+- `index.js`: cuentas, sesiones de 7 días, datos y preguntas a Claude.
+- El portal y las ventas están en la base D1, no en este repositorio.
+- Secretos, solo en Cloudflare: `ANTHROPIC_API_KEY` y `CODIGO_DUENO`.
+- `CODIGO_DUENO` sirve para crear la cuenta del dueño o recuperarla.
+- Las contraseñas no llegan al servidor: el navegador manda el resultado de 600,000 vueltas de PBKDF2.
