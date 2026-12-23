@@ -1,0 +1,15 @@
+{
+  "name": "mi-primera-ia-mialegria",
+  "main": "index.js",
+  "compatibility_date": "2026-08-01",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "vars": {
+    "ORIGENES": "https://danielmenzcar.github.io",
+    "TOPE_USD_MES": "60",
+    "CONSULTAS_DIA": "150"
+  },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "mi-primera-ia-mialegria", "database_id": "7ace28a6-97d0-48d1-b9a2-ae7ced9abbd1" }
+  ]
+}

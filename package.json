@@ -1,0 +1,17 @@
+{
+  "name": "mi-primera-ia-mialegria",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "deploy": "wrangler deploy", "dev": "wrangler dev" },
+  "devDependencies": { "wrangler": "4.177.0" },
+  "cloudflare": {
+    "bindings": {
+      "ANTHROPIC_API_KEY": { "description": "Clave de la API de Claude. Se crea en platform.claude.com. No la compartas con nadie." },
+      "CODIGO_DUENO": { "description": "Código secreto del dueño. Inventa uno de **16 letras y números o más**. Con él entras a dar acceso a tu equipo." },
+      "ORIGENES": { "description": "Página que puede usar este servidor. Déjalo como está." },
+      "TOPE_USD_MES": { "description": "Tope de gasto al mes, en dólares." },
+      "CONSULTAS_DIA": { "description": "Consultas al día por persona. Una pregunta usa de 2 a 5." }
+    }
+  }
+}
