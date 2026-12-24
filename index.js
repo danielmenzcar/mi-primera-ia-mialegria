@@ -107,7 +107,7 @@ async function usuarios(p, env, yo) {
 const COL = { app: ['admin', 'admin'], cargas: ['todos', 'admin'], ajustes: ['admin', 'admin'], opiniones: ['admin', 'todos'], sugerencias: ['admin', 'todos'], avisos: ['admin', 'todos'] };
 async function nube(p, env, yo) {
   const db = env.DB, reg = COL[p.col]; if (!reg) throw new Alto(400, 'pedido', 'El pedido no se entiende.');
-  const lee = p.op === 'lista' || p.op === 'trae', puede = reg[lee ? 0 : 1] === 'todos' || yo.rol === ADMIN || (lee && p.op === 'trae' && !p.ids && p.col === 'ajustes' && ['historico', 'metas'].includes(p.id));
+  const lee = p.op === 'lista' || p.op === 'trae', puede = reg[lee ? 0 : 1] === 'todos' || yo.rol === ADMIN || (lee && p.op === 'trae' && !p.ids && p.col === 'ajustes' && ['historico', 'metas', 'robot'].includes(p.id));
   if (!puede || (p.op === 'borra' && yo.rol !== ADMIN)) throw new Alto(403, 'permiso', 'Tu cuenta no tiene permiso para esto.');
   if (p.op === 'lista') return { docs: (await db.prepare('SELECT id, fecha, meta FROM nube WHERE col = ? AND fecha >= ? ORDER BY fecha DESC LIMIT 5000').bind(p.col, String(p.desde || '')).all()).results };
   if (p.op === 'trae') {
@@ -201,7 +201,7 @@ export default {
     const da = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: h });
     if (req.method === 'OPTIONS') return new Response(null, { status: ok ? 204 : 403, headers: h });
     const ruta = new URL(req.url).pathname;
-    if (req.method === 'GET' && ruta === '/') return da({ servidor: 'Portal de ventas Mi Alegría', version: 3, clave: !!env.ANTHROPIC_API_KEY, codigo: limpia(env.CODIGO_DUENO).length >= 16, base: !!env.DB });
+    if (req.method === 'GET' && ruta === '/') return da({ servidor: 'Portal de ventas Mi Alegría', version: 4, clave: !!env.ANTHROPIC_API_KEY, codigo: limpia(env.CODIGO_DUENO).length >= 16, base: !!env.DB });
     if (req.method !== 'POST') return da({ error: 'No existe.' }, 404);
     if (!ok && !(ruta === '/robot' && !de)) return da({ error: 'Esta página no tiene permiso.' }, 403);
     try {
