@@ -107,7 +107,7 @@ async function usuarios(p, env, yo) {
 const COL = { app: ['admin', 'admin'], cargas: ['todos', 'admin'], ajustes: ['admin', 'admin'], opiniones: ['admin', 'todos'], sugerencias: ['admin', 'todos'], avisos: ['admin', 'todos'] };
 async function nube(p, env, yo) {
   const db = env.DB, reg = COL[p.col]; if (!reg) throw new Alto(400, 'pedido', 'El pedido no se entiende.');
-  const lee = p.op === 'lista' || p.op === 'trae', puede = reg[lee ? 0 : 1] === 'todos' || yo.rol === ADMIN || (lee && p.op === 'trae' && !p.ids && p.col === 'ajustes' && ['historico', 'metas', 'robot'].includes(p.id));
+  const lee = p.op === 'lista' || p.op === 'trae', puede = reg[lee ? 0 : 1] === 'todos' || yo.rol === ADMIN || (lee && p.op === 'trae' && !p.ids && p.col === 'ajustes' && (['historico', 'metas', 'robot'].includes(p.id) || /^devoluciones-[a-z-]+$/.test(p.id)));
   if (!puede || (p.op === 'borra' && yo.rol !== ADMIN)) throw new Alto(403, 'permiso', 'Tu cuenta no tiene permiso para esto.');
   if (p.op === 'lista') return { docs: (await db.prepare('SELECT id, fecha, meta FROM nube WHERE col = ? AND fecha >= ? ORDER BY fecha DESC LIMIT 5000').bind(p.col, String(p.desde || '')).all()).results };
   if (p.op === 'trae') {
@@ -151,6 +151,14 @@ async function robot(p, env, req) {
     const L = p.cadenas.map(c => ({ cadena: CADENAS[c.id] || mal('Cadena desconocida.'), estado: String(c.estado || '').slice(0, 20), texto: String(c.texto || '').slice(0, 200), hasta: /^\d{4}-\d\d-\d\d$/.test(c.hasta) ? c.hasta : '' }));
     await db.batch([usa, db.prepare("INSERT INTO nube VALUES ('ajustes', 'robot', '', ?1, NULL, NULL) ON CONFLICT(col, id) DO UPDATE SET meta = ?1").bind(JSON.stringify({ d: { cuando: ya, cadenas: L } }))]);
     return { ok: true };
+  }
+  if (p.op === 'devoluciones') { // la lista completa de una cadena: pendientes y las que ya salieron
+    const cadena = Object.hasOwn(CADENAS, p.id) ? CADENAS[p.id] : mal('Cadena desconocida.'), T = (v, n = 80) => String(v ?? '').slice(0, n), N = v => Number.isFinite(v) ? Math.round(v * 100) / 100 : mal('Una devolución trae un número que no se entiende.'), F = v => /^\d{4}-\d\d-\d\d$/.test(v) ? v : mal('Una devolución trae otra fecha.');
+    F(p.al); if (!Array.isArray(p.filas) || p.filas.length > 3000) mal('Las devoluciones no se entienden.');
+    const L = p.filas.map(x => ({ folio: /^[\w-]{1,30}$/.test(x.folio) ? x.folio : mal('Falta un folio.'), tienda: T(x.tienda), fecha: F(x.fecha), total: N(x.total), visto: x.visto ? F(x.visto) : '', salio: x.salio ? F(x.salio) : '', art: Array.isArray(x.art) ? x.art.slice(0, 300).map(a => ({ clave: T(a.clave, 30), sku: T(a.sku, 30), producto: T(a.producto), piezas: N(a.piezas), total: N(a.total) })) : null }));
+    const j = JSON.stringify(L); if (j.length > 1500000) mal('Son demasiadas devoluciones.');
+    await db.batch([usa, db.prepare("INSERT INTO nube VALUES ('ajustes', ?1, '', ?2, NULL, NULL) ON CONFLICT(col, id) DO UPDATE SET meta = ?2").bind('devoluciones-' + p.id, JSON.stringify({ d: { cadena, al: p.al, subido: ya, json: j } }))]);
+    return { ok: true, folios: L.length };
   }
   if (p.op !== 'dia') mal('El pedido no se entiende.');
   const cadena = Object.hasOwn(CADENAS, p.id) ? CADENAS[p.id] : mal('Cadena desconocida.'), t = Date.parse(p.fecha + 'T00:00:00Z');
@@ -201,7 +209,7 @@ export default {
     const da = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: h });
     if (req.method === 'OPTIONS') return new Response(null, { status: ok ? 204 : 403, headers: h });
     const ruta = new URL(req.url).pathname;
-    if (req.method === 'GET' && ruta === '/') return da({ servidor: 'Portal de ventas Mi Alegría', version: 4, clave: !!env.ANTHROPIC_API_KEY, codigo: limpia(env.CODIGO_DUENO).length >= 16, base: !!env.DB });
+    if (req.method === 'GET' && ruta === '/') return da({ servidor: 'Portal de ventas Mi Alegría', version: 5, clave: !!env.ANTHROPIC_API_KEY, codigo: limpia(env.CODIGO_DUENO).length >= 16, base: !!env.DB });
     if (req.method !== 'POST') return da({ error: 'No existe.' }, 404);
     if (!ok && !(ruta === '/robot' && !de)) return da({ error: 'Esta página no tiene permiso.' }, 403);
     try {
