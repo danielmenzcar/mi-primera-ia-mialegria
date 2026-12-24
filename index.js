@@ -23,6 +23,7 @@ const tablas = db => listo ??= db.batch([
   'CREATE TABLE IF NOT EXISTS nube (col TEXT NOT NULL, id TEXT NOT NULL, fecha TEXT NOT NULL, meta TEXT NOT NULL, gz TEXT, ligero TEXT, PRIMARY KEY (col, id))',
   'CREATE TABLE IF NOT EXISTS sesiones (token TEXT PRIMARY KEY, persona TEXT NOT NULL, vence INTEGER NOT NULL)',
   'CREATE TABLE IF NOT EXISTS cuentas (clave TEXT PRIMARY KEY, n REAL NOT NULL, vence INTEGER NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS llaves (id TEXT PRIMARY KEY, huella TEXT NOT NULL, creada TEXT NOT NULL, usada TEXT)',
 ].map(q => db.prepare(q))).catch(e => { listo = null; throw e; });
 const suma = (db, clave, n, vence) => db.prepare('INSERT INTO cuentas VALUES (?1, ?2, ?3) ON CONFLICT(clave) DO UPDATE SET n = n + ?2 RETURNING n').bind(clave, n, vence).first('n');
 const cuanto = async (db, clave) => (await db.prepare('SELECT n FROM cuentas WHERE clave = ?').bind(clave).first('n')) || 0;
@@ -125,6 +126,45 @@ async function nube(p, env, yo) {
   return {};
 }
 
+// El robot de la oficina deja las ventas con una llave aparte. Con ella no se puede leer, borrar ni entrar al portal.
+async function llave(p, env, yo) {
+  soloAdmin(yo); const db = env.DB;
+  if (p.accion === 'crear') {
+    const k = azar(40);
+    await db.prepare("INSERT INTO llaves VALUES ('robot', ?1, ?2, NULL) ON CONFLICT(id) DO UPDATE SET huella = ?1, creada = ?2, usada = NULL").bind(await huella('robot|' + k), new Date().toISOString()).run();
+    return { llave: k };
+  }
+  if (p.accion === 'borrar') await db.prepare("DELETE FROM llaves WHERE id = 'robot'").run();
+  const q = await db.prepare("SELECT creada, usada FROM llaves WHERE id = 'robot'").first();
+  return { hay: !!q, creada: q?.creada || null, usada: q?.usada || null };
+}
+const CADENAS = { sears: 'Sears', sanborns: 'Sanborns', 'la-comer': 'La Comer', liverpool: 'Liverpool', soriana: 'Soriana', chedraui: 'Chedraui', walmart: 'Walmart', juguetron: 'Juguetron', 'palacio-de-hierro': 'Palacio de Hierro' };
+const zip = t => typeof t === 'string' && t.length > 20 && /^H4sI[A-Za-z0-9+/]+=*$/.test(t);
+async function robot(p, env, req) {
+  const db = env.DB, falla = await frena(db, req, '*robot'), k = (req.headers.get('authorization') || '').replace(/^Bearer /, '');
+  const q = await db.prepare("SELECT huella FROM llaves WHERE id = 'robot'").first();
+  if (!q || !/^[A-Z2-9]{40}$/.test(k) || q.huella !== await huella('robot|' + k)) { await falla(); throw new Alto(401, 'llave', 'La llave del robot no sirve. Crea otra en el portal.'); }
+  const ya = new Date().toISOString(), usa = db.prepare("UPDATE llaves SET usada = ? WHERE id = 'robot'").bind(ya), mal = t => { throw new Alto(400, 'pedido', t); };
+  if (p.op === 'prueba') { await usa.run(); return { ok: true }; }
+  if (p.op === 'estado') {
+    if (!Array.isArray(p.cadenas) || p.cadenas.length > 12) mal('El estado no se entiende.');
+    const L = p.cadenas.map(c => ({ cadena: CADENAS[c.id] || mal('Cadena desconocida.'), estado: String(c.estado || '').slice(0, 20), texto: String(c.texto || '').slice(0, 200), hasta: /^\d{4}-\d\d-\d\d$/.test(c.hasta) ? c.hasta : '' }));
+    await db.batch([usa, db.prepare("INSERT INTO nube VALUES ('ajustes', 'robot', '', ?1, NULL, NULL) ON CONFLICT(col, id) DO UPDATE SET meta = ?1").bind(JSON.stringify({ d: { cuando: ya, cadenas: L } }))]);
+    return { ok: true };
+  }
+  if (p.op !== 'dia') mal('El pedido no se entiende.');
+  const cadena = Object.hasOwn(CADENAS, p.id) ? CADENAS[p.id] : mal('Cadena desconocida.'), t = Date.parse(p.fecha + 'T00:00:00Z');
+  if (!/^\d{4}-\d\d-\d\d$/.test(p.fecha) || !(t <= Date.now()) || t < Date.now() - 60 * DIA) mal('La fecha está fuera de los últimos 60 días.');
+  if (!Array.isArray(p.partes) || !p.partes.length || p.partes.length > 40) mal('Faltan las partes del día.');
+  const n = p.partes.length, id = i => `${p.id}_${p.fecha}_${i}`;
+  await db.batch([usa, ...p.partes.map((x, i) => {
+    if (!zip(x.gz) || !zip(x.ligero) || ![x.filas, x.piezas, x.importe, x.l].every(Number.isFinite) || x.filas < 1 || x.filas > 1500) mal('Una parte del día no se entiende.');
+    const m = JSON.stringify({ d: { cadena, fecha: p.fecha, parte: i + 1, partes: n, filas: x.filas, piezas: x.piezas, importe: x.importe, subido: ya, por: 'robot' }, l: x.l });
+    return db.prepare('INSERT INTO nube VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(col, id) DO UPDATE SET fecha = ?3, meta = ?4, gz = ?5, ligero = ?6').bind('cargas', id(i + 1), p.fecha, m, x.gz, x.ligero);
+  }), db.prepare("DELETE FROM nube WHERE col = 'cargas' AND id LIKE ?1 AND CAST(substr(id, ?2) AS INTEGER) > ?3").bind(`${p.id}_${p.fecha}_%`, p.id.length + 13, n)]);
+  return { ok: true, partes: n };
+}
+
 async function preguntar(p, env, yo) {
   const modelo = MODELOS[p.modo] || MODELOS.rapida, [pe, ps] = PRECIOS[modelo], db = env.DB;
   if (!env.ANTHROPIC_API_KEY) throw new Alto(500, 'config', 'Falta poner la clave de Claude en el servidor.');
@@ -161,9 +201,9 @@ export default {
     const da = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: h });
     if (req.method === 'OPTIONS') return new Response(null, { status: ok ? 204 : 403, headers: h });
     const ruta = new URL(req.url).pathname;
-    if (req.method === 'GET' && ruta === '/') return da({ servidor: 'Portal de ventas Mi Alegría', version: 2, clave: !!env.ANTHROPIC_API_KEY, codigo: limpia(env.CODIGO_DUENO).length >= 16, base: !!env.DB });
+    if (req.method === 'GET' && ruta === '/') return da({ servidor: 'Portal de ventas Mi Alegría', version: 3, clave: !!env.ANTHROPIC_API_KEY, codigo: limpia(env.CODIGO_DUENO).length >= 16, base: !!env.DB });
     if (req.method !== 'POST') return da({ error: 'No existe.' }, 404);
-    if (!ok) return da({ error: 'Esta página no tiene permiso.' }, 403);
+    if (!ok && !(ruta === '/robot' && !de)) return da({ error: 'Esta página no tiene permiso.' }, 403);
     try {
       const t = await req.text(); if (t.length > MAX_BYTES) throw new Alto(413, 'largo', 'La plática ya es muy larga. Empieza una nueva.');
       let p; try { p = JSON.parse(t); } catch { throw new Alto(400, 'pedido', 'El pedido no se entiende.'); }
@@ -171,6 +211,7 @@ export default {
       await tablas(env.DB);
       if (ruta === '/entrar') return da(await entrar(p, env, req));
       if (ruta === '/activar') return da(await activar(p, env, req));
+      if (ruta === '/robot') return da(await robot(p, env, req));
       const yo = await sesion(env, req);
       if (ruta === '/clave') return da(await cambiar(p, env, yo));
       if (yo.temporal && ruta !== '/salir') throw new Alto(403, 'cambiar', 'Primero elige tu contraseña.');
@@ -183,6 +224,7 @@ export default {
       if (ruta === '/nube') return da(await nube(p, env, yo));
       if (ruta === '/preguntar') return da(await preguntar(p, env, yo));
       if (ruta === '/usuarios') return da(await usuarios(p, env, yo));
+      if (ruta === '/llave') return da(await llave(p, env, yo));
       if (ruta === '/salir') { await env.DB.prepare('DELETE FROM sesiones WHERE token = ?').bind(await huella(req.headers.get('authorization').replace(/^Bearer /, ''))).run(); return da({}); }
       return da({ error: 'No existe.' }, 404);
     } catch (e) {
