@@ -181,6 +181,12 @@ async function robot(p, env, req) {
   return { ok: true, partes: n };
 }
 
+// Cuánto queda del tope del mes (lo comparten todas las cuentas) y cuántas preguntas le quedan hoy a esta persona.
+async function credito(env, yo) {
+  const tope = Number(env.TOPE_USD_MES) || 10, dia = Number(env.CONSULTAS_DIA) || 150;
+  return { queda: +Math.max(0, tope - await cuanto(env.DB, claveMes())).toFixed(2), tope, hoy: Math.max(0, dia - await cuanto(env.DB, claveDia(yo.id))), dia };
+}
+
 async function preguntar(p, env, yo) {
   const modelo = MODELOS[p.modo] || MODELOS.rapida, [pe, ps] = PRECIOS[modelo], db = env.DB;
   if (!env.ANTHROPIC_API_KEY) throw new Alto(500, 'config', 'Falta poner la clave de Claude en el servidor.');
@@ -207,7 +213,7 @@ async function preguntar(p, env, yo) {
   }
   const u = d.usage || {}, costo = ((u.input_tokens || 0) * pe + (u.cache_creation_input_tokens || 0) * pe * 1.25 + (u.cache_read_input_tokens || 0) * pe * .1 + (u.output_tokens || 0) * ps) / 1e6;
   await suma(db, claveMes(), costo, Date.now() + 70 * DIA);
-  return { contenido: d.content || [], fin: d.stop_reason };
+  return { contenido: d.content || [], fin: d.stop_reason, credito: await credito(env, yo) };
 }
 
 export default {
@@ -217,7 +223,7 @@ export default {
     const da = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: h });
     if (req.method === 'OPTIONS') return new Response(null, { status: ok ? 204 : 403, headers: h });
     const ruta = new URL(req.url).pathname;
-    if (req.method === 'GET' && ruta === '/') return da({ servidor: 'Portal de ventas Mi Alegría', version: 6, clave: !!env.ANTHROPIC_API_KEY, codigo: limpia(env.CODIGO_DUENO).length >= 16, base: !!env.DB });
+    if (req.method === 'GET' && ruta === '/') return da({ servidor: 'Portal de ventas Mi Alegría', version: 7, clave: !!env.ANTHROPIC_API_KEY, codigo: limpia(env.CODIGO_DUENO).length >= 16, base: !!env.DB });
     if (req.method !== 'POST') return da({ error: 'No existe.' }, 404);
     if (!ok && !(ruta === '/robot' && !de)) return da({ error: 'Esta página no tiene permiso.' }, 403);
     try {
@@ -237,6 +243,7 @@ export default {
         return da({ gz });
       }
       if (ruta === '/yo') return da({ usuario: yo.usuario, nombre: yo.nombre, rol: yo.rol, vence: yo.vence });
+      if (ruta === '/credito') return da(await credito(env, yo));
       if (ruta === '/nube') return da(await nube(p, env, yo));
       if (ruta === '/preguntar') return da(await preguntar(p, env, yo));
       if (ruta === '/usuarios') return da(await usuarios(p, env, yo));
