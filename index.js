@@ -27,8 +27,10 @@ const tablas = db => listo ??= db.batch([
 ].map(q => db.prepare(q))).catch(e => { listo = null; throw e; });
 const suma = (db, clave, n, vence) => db.prepare('INSERT INTO cuentas VALUES (?1, ?2, ?3) ON CONFLICT(clave) DO UPDATE SET n = n + ?2 RETURNING n').bind(clave, n, vence).first('n');
 const cuanto = async (db, clave) => (await db.prepare('SELECT n FROM cuentas WHERE clave = ?').bind(clave).first('n')) || 0;
-const claveMes = () => 'gasto|' + new Date().toISOString().slice(0, 7);
-const claveDia = id => 'uso|' + id + '|' + new Date().toISOString().slice(0, 10);
+// El mes y el día cambian a la medianoche de México.
+const hoyMx = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Mexico_City', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+const claveMes = () => 'gasto|' + hoyMx().slice(0, 7);
+const claveDia = id => 'uso|' + id + '|' + hoyMx();
 
 const ADMIN = 'Administrador', ROLES = [ADMIN, 'Trabajador'];
 const usuarioDe = u => { u = String(u ?? '').trim().toLowerCase(); if (!/^[a-z0-9._-]{3,30}$/.test(u)) throw new Alto(400, 'usuario', 'El usuario lleva de 3 a 30 letras o números, sin espacios ni acentos.'); return u; };
@@ -184,7 +186,8 @@ async function robot(p, env, req) {
 // Cuánto queda del tope del mes (lo comparten todas las cuentas) y cuántas preguntas le quedan hoy a esta persona.
 async function credito(env, yo) {
   const tope = Number(env.TOPE_USD_MES) || 10, dia = Number(env.CONSULTAS_DIA) || 150;
-  return { queda: +Math.max(0, tope - await cuanto(env.DB, claveMes())).toFixed(2), tope, hoy: Math.max(0, dia - await cuanto(env.DB, claveDia(yo.id))), dia };
+  const [a, m] = hoyMx().split('-').map(Number), renueva = m === 12 ? `${a + 1}-01-01` : `${a}-${String(m + 1).padStart(2, '0')}-01`;
+  return { renueva, queda: +Math.max(0, tope - await cuanto(env.DB, claveMes())).toFixed(2), tope, hoy: Math.max(0, dia - await cuanto(env.DB, claveDia(yo.id))), dia };
 }
 
 async function preguntar(p, env, yo) {
@@ -223,7 +226,7 @@ export default {
     const da = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: h });
     if (req.method === 'OPTIONS') return new Response(null, { status: ok ? 204 : 403, headers: h });
     const ruta = new URL(req.url).pathname;
-    if (req.method === 'GET' && ruta === '/') return da({ servidor: 'Portal de ventas Mi Alegría', version: 7, clave: !!env.ANTHROPIC_API_KEY, codigo: limpia(env.CODIGO_DUENO).length >= 16, base: !!env.DB });
+    if (req.method === 'GET' && ruta === '/') return da({ servidor: 'Portal de ventas Mi Alegría', version: 8, clave: !!env.ANTHROPIC_API_KEY, codigo: limpia(env.CODIGO_DUENO).length >= 16, base: !!env.DB });
     if (req.method !== 'POST') return da({ error: 'No existe.' }, 404);
     if (!ok && !(ruta === '/robot' && !de)) return da({ error: 'Esta página no tiene permiso.' }, 403);
     try {
