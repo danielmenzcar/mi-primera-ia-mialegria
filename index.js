@@ -104,7 +104,7 @@ async function usuarios(p, env, yo) {
 }
 
 // Datos del portal. Todos leen las ventas; solo un administrador las cambia. Cualquiera deja opiniones, sugerencias y avisos, y solo un administrador los lee.
-const COL = { app: ['admin', 'admin'], cargas: ['todos', 'admin'], ajustes: ['admin', 'admin'], opiniones: ['admin', 'todos'], sugerencias: ['admin', 'todos'], avisos: ['admin', 'todos'] };
+const COL = { app: ['admin', 'admin'], cargas: ['todos', 'admin'], meses: ['todos', 'admin'], ajustes: ['admin', 'admin'], opiniones: ['admin', 'todos'], sugerencias: ['admin', 'todos'], avisos: ['admin', 'todos'] };
 async function nube(p, env, yo) {
   const db = env.DB, reg = COL[p.col]; if (!reg) throw new Alto(400, 'pedido', 'El pedido no se entiende.');
   const lee = p.op === 'lista' || p.op === 'trae', puede = reg[lee ? 0 : 1] === 'todos' || yo.rol === ADMIN || (lee && p.op === 'trae' && !p.ids && p.col === 'ajustes' && (['historico', 'metas', 'robot'].includes(p.id) || /^devoluciones-[a-z-]+$/.test(p.id)));
@@ -160,6 +160,14 @@ async function robot(p, env, req) {
     await db.batch([usa, db.prepare("INSERT INTO nube VALUES ('ajustes', ?1, '', ?2, NULL, NULL) ON CONFLICT(col, id) DO UPDATE SET meta = ?2").bind('devoluciones-' + p.id, JSON.stringify({ d: { cadena, al: p.al, subido: ya, json: j } }))]);
     return { ok: true, folios: L.length };
   }
+  if (p.op === 'mes') { // un mes de antes: `res` es el resumen por tienda y por juguete, que abre el portal; `det`, los dos juntos, solo se guarda
+    const cadena = Object.hasOwn(CADENAS, p.id) ? CADENAS[p.id] : mal('Cadena desconocida.'), F = v => /^\d{4}-\d\d-\d\d$/.test(v) && Number.isFinite(Date.parse(v + 'T00:00:00Z'));
+    if (!/^20\d\d-(0[1-9]|1[0-2])$/.test(p.mes) || p.mes < '2020-01' || !F(p.ini) || !F(p.fin) || p.ini > p.fin || p.ini.slice(0, 7) !== p.mes || p.fin.slice(0, 7) !== p.mes || Date.parse(p.fin + 'T00:00:00Z') > Date.now()) mal('El mes no se entiende.');
+    if (!zip(p.res) || (p.det && !zip(p.det)) || ![p.filas, p.piezas, p.importe].every(Number.isFinite) || p.filas < 1) mal('El mes llegó incompleto.');
+    const m = JSON.stringify({ d: { cadena, mes: p.mes, ini: p.ini, fin: p.fin, filas: p.filas, piezas: p.piezas, importe: p.importe, subido: ya, por: 'robot' } });
+    await db.batch([usa, db.prepare("INSERT INTO nube VALUES ('meses', ?1, ?2, ?3, ?4, ?5) ON CONFLICT(col, id) DO UPDATE SET fecha = ?2, meta = ?3, gz = ?4, ligero = ?5").bind(`${p.id}_${p.mes}`, p.ini, m, p.res, p.det || null)]);
+    return { ok: true };
+  }
   if (p.op !== 'dia') mal('El pedido no se entiende.');
   const cadena = Object.hasOwn(CADENAS, p.id) ? CADENAS[p.id] : mal('Cadena desconocida.'), t = Date.parse(p.fecha + 'T00:00:00Z');
   if (!/^\d{4}-\d\d-\d\d$/.test(p.fecha) || !(t <= Date.now()) || t < Date.now() - 60 * DIA) mal('La fecha está fuera de los últimos 60 días.');
@@ -209,7 +217,7 @@ export default {
     const da = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: h });
     if (req.method === 'OPTIONS') return new Response(null, { status: ok ? 204 : 403, headers: h });
     const ruta = new URL(req.url).pathname;
-    if (req.method === 'GET' && ruta === '/') return da({ servidor: 'Portal de ventas Mi Alegría', version: 5, clave: !!env.ANTHROPIC_API_KEY, codigo: limpia(env.CODIGO_DUENO).length >= 16, base: !!env.DB });
+    if (req.method === 'GET' && ruta === '/') return da({ servidor: 'Portal de ventas Mi Alegría', version: 6, clave: !!env.ANTHROPIC_API_KEY, codigo: limpia(env.CODIGO_DUENO).length >= 16, base: !!env.DB });
     if (req.method !== 'POST') return da({ error: 'No existe.' }, 404);
     if (!ok && !(ruta === '/robot' && !de)) return da({ error: 'Esta página no tiene permiso.' }, 403);
     try {
